@@ -18,9 +18,9 @@ a 0-48 hour forecast slider.
 | Backend | Django 5 (plain `JsonResponse`, no DRF) | Small API surface, one dependency |
 | Frontend | React 18 + TypeScript + Vite | Fast dev server, typed API contract |
 | Map | Leaflet + OpenStreetMap tiles, leaflet.heat | Free, no API key |
-| Routing | OSRM public router (`alternatives=3`) | Free, no API key |
+| Routing | OSRM public router, falling back to routing.openstreetmap.de, then Valhalla | Free, no API key; survives one provider rate-limiting |
 | Geocoding | Nominatim (OpenStreetMap) | Free, no API key |
-| Weather | Open-Meteo hourly forecast | Free, no API key, mph + inches units |
+| Weather | Open-Meteo hourly forecast, falling back to MET Norway | Free, no API key |
 
 No API keys are required anywhere.
 
@@ -85,8 +85,8 @@ cd backend
 python manage.py test routing
 ```
 
-13 unit tests cover the risk thresholds, load rules, recommendation ordering,
-checkpoint sampling and unit conversions.
+31 unit tests cover the risk thresholds, load rules, recommendation ordering,
+checkpoint sampling, unit conversions, provider fallbacks and plan caching.
 
 ## API
 
@@ -118,7 +118,7 @@ backend/
   routing/
     risk.py          Risk thresholds, load rules, recommendation ordering
     geo.py           Haversine distance, checkpoint sampling
-    clients.py       Nominatim / OSRM / Open-Meteo clients (stdlib only)
+    clients.py       Geocoding / routing / weather clients with provider fallbacks (stdlib only)
     planner.py       Orchestration: routes -> checkpoints -> weather -> ranking
     views.py         /api/plan/, /api/geocode/, /api/health/
     tests.py         Unit tests for the logic above
@@ -131,9 +131,18 @@ frontend/
 
 ## Design notes
 
+- **Provider fallback chains.** The free public APIs rate-limit by IP, and
+  shared hosting IPs hit those limits often. Routing tries OSRM, then the
+  OSRM-compatible routing.openstreetmap.de, then Valhalla; weather tries
+  Open-Meteo, then MET Norway. A provider that just failed is skipped for
+  five minutes, and error messages name the provider that failed.
 - **One weather call per plan.** All checkpoints of all three routes are
   batched into a single Open-Meteo request (it accepts many coordinates),
-  instead of one request per checkpoint.
+  instead of one request per checkpoint. On the MET Norway fallback,
+  nearby checkpoints share a 0.1-degree grid cell and results are cached.
+- **Cached plans, stale on error.** Plans are cached for 30 minutes; if
+  every provider is failing and an earlier plan for the same trip exists,
+  it is served with a warning instead of an error.
 - **ETA-based weather.** A checkpoint's forecast hour is chosen by the
   truck's estimated arrival there (steady-progress assumption), not by the
   departure time - weather moves, and so does the truck.
@@ -162,10 +171,12 @@ Set `DJANGO_DEBUG=0`, `DJANGO_SECRET_KEY` to a random value and
 
 ## Limitations
 
-- OSRM's public server is a demo service with fair-use limits; a production
-  version would self-host OSRM or use a commercial routing API with truck
-  restrictions (height, weight, hazmat).
+- The public routing/weather servers are demo-grade services with fair-use
+  limits; the fallback chains ride out one provider rate-limiting, but a
+  production version would self-host OSRM/Valhalla or use a commercial API
+  with truck restrictions (height, weight, hazmat).
 - ETA assumes steady progress along the route; it does not model stops,
   traffic or speed changes in bad weather.
-- Open-Meteo forecast resolution is hourly and grid-based; checkpoint weather
-  is the nearest forecast hour, not a live observation.
+- Forecast resolution is hourly and grid-based; checkpoint weather is the
+  nearest forecast hour, not a live observation. On the MET Norway fallback,
+  snowfall is water-equivalent precipitation, which understates fluffy snow.

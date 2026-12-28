@@ -1,8 +1,13 @@
 """Route planning orchestration.
 
-Pipeline: geocode -> OSRM routes (3 alternatives) -> sample checkpoints ->
-one batched Open-Meteo call for every checkpoint of every route -> classify
-risk at each checkpoint's ETA -> summarise and rank the routes.
+Pipeline: geocode -> routes (3 alternatives, provider fallback chain in
+clients.py) -> sample checkpoints -> hourly weather for every checkpoint
+of every route -> classify risk at each checkpoint's ETA -> summarise and
+rank the routes.
+
+Plans are cached for 30 minutes. If every upstream provider is failing
+(e.g. rate-limited) and an earlier plan for the same trip exists, that
+stale plan is served with a warning instead of an error.
 """
 import copy
 import threading
@@ -18,7 +23,7 @@ ROUTE_NAMES = ["Route A", "Route B", "Route C"]
 # Repeat plans for the same trip are served from memory for a few minutes.
 # That keeps double-clicks and page refreshes from re-hitting the free
 # upstream APIs (which rate-limit by IP) for an identical answer.
-PLAN_CACHE_TTL_SECONDS = 600
+PLAN_CACHE_TTL_SECONDS = 1800
 _plan_cache: dict[tuple, tuple[float, dict]] = {}
 _plan_cache_lock = threading.Lock()
 
@@ -120,6 +125,26 @@ def _summarise(checkpoints: list[dict], spacing: float, duration: float, distanc
     }
 
 
+def _stale_plan(origin_query, destination_query, load_lb, spacing_miles):
+    """Most recent cached plan for this trip, whatever its departure hour,
+    or None. Used when live providers are failing: a slightly old forecast
+    beats an error page."""
+    prefix = (
+        origin_query.strip().lower(),
+        destination_query.strip().lower(),
+    )
+    suffix = (float(load_lb), float(spacing_miles))
+    with _plan_cache_lock:
+        candidates = [
+            (stored_at, result)
+            for key, (stored_at, result) in _plan_cache.items()
+            if key[:2] == prefix and key[3:] == suffix
+        ]
+    if not candidates:
+        return None
+    return copy.deepcopy(max(candidates, key=lambda item: item[0])[1])
+
+
 def plan_trip(origin_query: str, destination_query: str, departure_iso: str,
               load_lb: float, spacing_miles: float) -> dict:
     departure = _parse_departure(departure_iso)
@@ -131,6 +156,26 @@ def plan_trip(origin_query: str, destination_query: str, departure_iso: str,
         if cached and monotonic() - cached[0] < PLAN_CACHE_TTL_SECONDS:
             return copy.deepcopy(cached[1])
 
+    try:
+        result = _build_plan(
+            origin_query, destination_query, departure, load_lb, spacing_miles
+        )
+    except clients.UpstreamError:
+        stale = _stale_plan(origin_query, destination_query, load_lb, spacing_miles)
+        if stale is None:
+            raise
+        stale.setdefault("warnings", []).append(
+            "Live routing/weather services are unavailable right now, so this "
+            "is the most recent cached plan for this trip; its forecast may "
+            "be out of date."
+        )
+        return stale
+    with _plan_cache_lock:
+        _plan_cache[cache_key] = (monotonic(), copy.deepcopy(result))
+    return result
+
+
+def _build_plan(origin_query, destination_query, departure, load_lb, spacing_miles):
     origin = clients.geocode(origin_query)
     destination = clients.geocode(destination_query)
     raw_routes = _three_routes(origin, destination)
@@ -213,6 +258,4 @@ def plan_trip(origin_query: str, destination_query: str, departure_iso: str,
         "recommendation_reason": reason,
         "warnings": warnings,
     }
-    with _plan_cache_lock:
-        _plan_cache[cache_key] = (monotonic(), copy.deepcopy(result))
     return result

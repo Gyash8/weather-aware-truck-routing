@@ -200,3 +200,206 @@ class PlanCacheTests(SimpleTestCase):
         routes.assert_called_once()
         weather.assert_called_once()
         self.assertEqual(first["recommended_route_id"], second["recommended_route_id"])
+
+
+def _encode_polyline6(coords):
+    """Encode [[lon, lat], ...] the way Valhalla shapes are encoded."""
+    out, prev_lat, prev_lon = [], 0, 0
+    for lon, lat in coords:
+        for value, prev in ((round(lat * 1e6), prev_lat), (round(lon * 1e6), prev_lon)):
+            delta = value - prev
+            encoded = ~(delta << 1) if delta < 0 else delta << 1
+            while encoded >= 0x20:
+                out.append(chr((0x20 | (encoded & 0x1F)) + 63))
+                encoded >>= 5
+            out.append(chr(encoded + 63))
+        prev_lat, prev_lon = round(lat * 1e6), round(lon * 1e6)
+    return "".join(out)
+
+
+class ProviderErrorTests(SimpleTestCase):
+    def setUp(self):
+        clients._provider_cooldowns.clear()
+
+    def test_error_names_provider_and_rate_limit(self):
+        with patch("routing.clients.urllib.request.urlopen",
+                   side_effect=_http_error(429)), \
+                patch("routing.clients.sleep"):
+            with self.assertRaises(clients.UpstreamError) as ctx:
+                clients._get_json("https://example.test",
+                                  provider="Routing service (OSRM)")
+        self.assertIn("Routing service (OSRM)", str(ctx.exception))
+        self.assertIn("rate-limited (HTTP 429)", str(ctx.exception))
+
+
+class RoutingFallbackTests(SimpleTestCase):
+    ORIGIN = {"name": "Dallas, TX", "lat": 32.7767, "lon": -96.7970}
+    DESTINATION = {"name": "Houston, TX", "lat": 29.7604, "lon": -95.3698}
+    OSRM_ROUTE = {
+        "distance": 383_462, "duration": 15_191,
+        "geometry": {"coordinates": [[-96.797, 32.7767], [-95.3698, 29.7604]]},
+    }
+
+    def setUp(self):
+        clients._provider_cooldowns.clear()
+
+    def test_osrm_failure_falls_back_to_osrm_de(self):
+        def fake_get_json(url, provider=None, **kwargs):
+            if "router.project-osrm.org" in url:
+                raise clients.UpstreamError(
+                    "Routing service (OSRM) is rate-limited (HTTP 429)")
+            return {"code": "Ok", "routes": [dict(self.OSRM_ROUTE)]}
+
+        with patch("routing.clients._get_json", side_effect=fake_get_json) as get_json:
+            routes = clients.fetch_routes(self.ORIGIN, self.DESTINATION)
+        self.assertEqual(len(routes), 1)
+        self.assertEqual(routes[0]["distance"], 383_462)
+        hosts = [call.args[0] for call in get_json.call_args_list]
+        self.assertIn("router.project-osrm.org", hosts[0])
+        self.assertIn("routing.openstreetmap.de", hosts[1])
+
+    def test_both_osrm_hosts_fail_falls_back_to_valhalla(self):
+        coords = [[-96.797, 32.7767], [-96.0, 31.5], [-95.3698, 29.7604]]
+        valhalla = {
+            "trip": {"summary": {"length": 383.5, "time": 13_092},
+                     "legs": [{"shape": _encode_polyline6(coords)}]},
+            "alternates": [
+                {"trip": {"summary": {"length": 434.8, "time": 15_422},
+                          "legs": [{"shape": _encode_polyline6(coords)}]}},
+            ],
+        }
+
+        def fake_get_json(url, provider=None, **kwargs):
+            if "valhalla" in url:
+                return valhalla
+            raise clients.UpstreamError(f"{provider} is rate-limited (HTTP 429)")
+
+        with patch("routing.clients._get_json", side_effect=fake_get_json):
+            routes = clients.fetch_routes(self.ORIGIN, self.DESTINATION)
+        self.assertEqual(len(routes), 2)
+        self.assertAlmostEqual(routes[0]["distance"], 383_500)
+        self.assertEqual(routes[0]["duration"], 13_092)
+        self.assertEqual(routes[0]["geometry"]["coordinates"][0], [-96.797, 32.7767])
+        self.assertEqual(routes[0]["geometry"]["coordinates"][-1], [-95.3698, 29.7604])
+
+    def test_all_routing_providers_fail_names_each(self):
+        def fake_get_json(url, provider=None, **kwargs):
+            raise clients.UpstreamError(f"{provider} is rate-limited (HTTP 429)")
+
+        with patch("routing.clients._get_json", side_effect=fake_get_json):
+            with self.assertRaises(clients.UpstreamError) as ctx:
+                clients.fetch_routes(self.ORIGIN, self.DESTINATION)
+        message = str(ctx.exception)
+        for provider in clients.ROUTING_PROVIDERS:
+            self.assertIn(provider, message)
+
+    def test_failed_provider_is_skipped_on_cooldown(self):
+        def fake_get_json(url, provider=None, **kwargs):
+            if "router.project-osrm.org" in url:
+                raise clients.UpstreamError("rate-limited")
+            return {"code": "Ok", "routes": [dict(self.OSRM_ROUTE)]}
+
+        with patch("routing.clients._get_json", side_effect=fake_get_json) as get_json:
+            clients.fetch_routes(self.ORIGIN, self.DESTINATION)
+            get_json.reset_mock()
+            clients.fetch_routes(self.ORIGIN, self.DESTINATION)
+        hosts = [call.args[0] for call in get_json.call_args_list]
+        self.assertEqual(len(hosts), 1)
+        self.assertIn("routing.openstreetmap.de", hosts[0])
+
+
+class WeatherFallbackTests(SimpleTestCase):
+    def setUp(self):
+        clients._provider_cooldowns.clear()
+        clients._met_cache.clear()
+
+    def _met_payload(self, symbol="rain", precip_mm=2.54, wind_ms=10.0, temp=15.0):
+        return {"properties": {"timeseries": [
+            {"time": "2026-12-29T14:00:00Z", "data": {
+                "instant": {"details": {"wind_speed": wind_ms,
+                                        "air_temperature": temp}},
+                "next_1_hours": {"summary": {"symbol_code": symbol},
+                                 "details": {"precipitation_amount": precip_mm}},
+            }},
+            {"time": "2026-12-29T15:00:00Z", "data": {
+                "instant": {"details": {"wind_speed": 5.0,
+                                        "air_temperature": temp}},
+                "next_6_hours": {"summary": {"symbol_code": symbol},
+                                 "details": {"precipitation_amount": 0.0}},
+            }},
+            {"time": "2026-12-29T21:00:00Z", "data": {
+                "instant": {"details": {"wind_speed": 5.0,
+                                        "air_temperature": temp}},
+            }},
+        ]}}
+
+    def test_open_meteo_failure_falls_back_to_met_norway(self):
+        points = [{"lat": 32.7767, "lon": -96.7970},
+                  {"lat": 32.81, "lon": -96.75}]  # same 0.1-degree cell
+
+        def fake_get_json(url, provider=None, **kwargs):
+            if "open-meteo" in url:
+                raise clients.UpstreamError(
+                    "Weather service (Open-Meteo) is rate-limited (HTTP 429)")
+            return self._met_payload()
+
+        with patch("routing.clients._get_json", side_effect=fake_get_json) as get_json:
+            forecasts = clients.fetch_hourly_weather(points)
+        met_calls = [c for c in get_json.call_args_list if "api.met.no" in c.args[0]]
+        self.assertEqual(len(met_calls), 1)  # shared grid cell, one call
+        self.assertEqual(len(forecasts), 2)
+        first = forecasts[0]
+        self.assertEqual(first["times"][0], "2026-12-29T14:00")
+        self.assertAlmostEqual(first["wind_mph"][0], 22.37, places=1)  # 10 m/s
+        self.assertAlmostEqual(first["rain_in_hr"][0], 0.1, places=3)  # 2.54 mm
+        self.assertEqual(first["snow_in_hr"][0], 0.0)
+        # The 6-hourly entry is held forward to fill the hourly series.
+        self.assertIn("2026-12-29T20:00", first["times"])
+
+    def test_met_snow_symbol_maps_to_snowfall(self):
+        forecast = clients._met_forecast(
+            self._met_payload(symbol="heavysnow", precip_mm=12.7, temp=-2.0))
+        self.assertAlmostEqual(forecast["snow_in_hr"][0], 0.5, places=3)
+        self.assertEqual(forecast["rain_in_hr"][0], 0.0)
+
+    def test_all_weather_providers_fail_names_each(self):
+        def fake_get_json(url, provider=None, **kwargs):
+            raise clients.UpstreamError(f"{provider} is rate-limited (HTTP 429)")
+
+        with patch("routing.clients._get_json", side_effect=fake_get_json):
+            with self.assertRaises(clients.UpstreamError) as ctx:
+                clients.fetch_hourly_weather([{"lat": 32.7767, "lon": -96.7970}])
+        for provider in clients.WEATHER_PROVIDERS:
+            self.assertIn(provider, str(ctx.exception))
+
+
+class StalePlanTests(SimpleTestCase):
+    def setUp(self):
+        planner._plan_cache.clear()
+
+    def test_stale_plan_served_with_warning_when_upstream_fails(self):
+        route = {
+            "distance": 380_000, "duration": 14_400,
+            "geometry": {"coordinates": [[-96.7970, 32.7767], [-95.3698, 29.7604]]},
+        }
+        forecast = {"times": [], "wind_mph": [], "rain_in_hr": [], "snow_in_hr": []}
+        with patch("routing.planner._three_routes", return_value=[dict(route)]), \
+                patch("routing.planner.clients.fetch_hourly_weather",
+                      side_effect=lambda points: [dict(forecast) for _ in points]):
+            planner.plan_trip("Dallas, TX", "Houston, TX",
+                              "2026-12-29T14:00:00Z", 35_000, 25)
+        # A later departure hour misses the fresh cache, and now every
+        # provider is failing: the earlier plan comes back with a warning.
+        with patch("routing.planner._three_routes",
+                   side_effect=clients.UpstreamError("All routing services failed")):
+            stale = planner.plan_trip("Dallas, TX", "Houston, TX",
+                                      "2026-12-30T09:00:00Z", 35_000, 25)
+        self.assertEqual(stale["departure"], "2026-12-29T14:00:00+00:00")
+        self.assertTrue(any("cached plan" in w for w in stale["warnings"]))
+
+    def test_upstream_failure_without_cache_still_raises(self):
+        with patch("routing.planner._three_routes",
+                   side_effect=clients.UpstreamError("All routing services failed")):
+            with self.assertRaises(clients.UpstreamError):
+                planner.plan_trip("Dallas, TX", "Houston, TX",
+                                  "2026-12-29T14:00:00Z", 35_000, 25)

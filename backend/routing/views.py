@@ -58,7 +58,7 @@ def plan(request):
         return JsonResponse({"error": str(exc)}, status=400)
     except clients.UpstreamError as exc:
         return JsonResponse(
-            {"error": f"An upstream service failed: {exc}. Please retry in a moment."},
+            {"error": f"{exc}. Please retry in a moment."},
             status=502,
         )
     return JsonResponse(result)
