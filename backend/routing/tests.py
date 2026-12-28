@@ -151,7 +151,7 @@ class RetryTests(SimpleTestCase):
                 patch("routing.clients.sleep") as sleep:
             self.assertEqual(clients._get_json("https://example.test"), {"ok": True})
         self.assertEqual(urlopen.call_count, 2)
-        sleep.assert_called_once_with(1)
+        sleep.assert_called_once_with(0.5)
 
     def test_retry_after_is_honoured_and_capped(self):
         responses = [_http_error(503, retry_after=60), _FakeResponse({"ok": True})]
@@ -167,7 +167,7 @@ class RetryTests(SimpleTestCase):
             with self.assertRaises(clients.UpstreamError):
                 clients._get_json("https://example.test")
         self.assertEqual(urlopen.call_count, clients.MAX_RETRIES + 1)
-        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 3])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.5])
 
     def test_client_error_not_retried(self):
         with patch("routing.clients.urllib.request.urlopen",
@@ -191,7 +191,7 @@ class PlanCacheTests(SimpleTestCase):
         forecast = {"times": [], "wind_mph": [], "rain_in_hr": [], "snow_in_hr": []}
         with patch("routing.planner._three_routes", return_value=[dict(route)]) as routes, \
                 patch("routing.planner.clients.fetch_hourly_weather",
-                      side_effect=lambda points: [dict(forecast) for _ in points]) as weather:
+                      side_effect=lambda points, **kwargs: [dict(forecast) for _ in points]) as weather:
             first = planner.plan_trip("Dallas, TX", "Houston, TX",
                                       "2026-12-29T14:00:00Z", 35_000, 25)
             # Same trip within the same departure hour: no new upstream calls.
@@ -385,7 +385,7 @@ class StalePlanTests(SimpleTestCase):
         forecast = {"times": [], "wind_mph": [], "rain_in_hr": [], "snow_in_hr": []}
         with patch("routing.planner._three_routes", return_value=[dict(route)]), \
                 patch("routing.planner.clients.fetch_hourly_weather",
-                      side_effect=lambda points: [dict(forecast) for _ in points]):
+                      side_effect=lambda points, **kwargs: [dict(forecast) for _ in points]):
             planner.plan_trip("Dallas, TX", "Houston, TX",
                               "2026-12-29T14:00:00Z", 35_000, 25)
         # A later departure hour misses the fresh cache, and now every
@@ -403,3 +403,159 @@ class StalePlanTests(SimpleTestCase):
             with self.assertRaises(clients.UpstreamError):
                 planner.plan_trip("Dallas, TX", "Houston, TX",
                                   "2026-12-29T14:00:00Z", 35_000, 25)
+
+
+class WeatherDedupeTests(SimpleTestCase):
+    def setUp(self):
+        clients._provider_cooldowns.clear()
+
+    def test_nearby_points_share_a_grid_cell(self):
+        points = [
+            {"lat": 32.7767, "lon": -96.7970},
+            {"lat": 32.81, "lon": -96.75},    # same 0.1-degree cell as above
+            {"lat": 35.0, "lon": -95.0},      # a different cell
+            {"lat": 32.79, "lon": -96.79},    # same cell again
+        ]
+        unique, indexes = clients._dedupe_points(points)
+        self.assertEqual(len(unique), 2)
+        self.assertEqual(indexes, [0, 0, 1, 0])
+
+    def test_fetch_dedupes_before_calling_open_meteo(self):
+        # 30 checkpoints along two overlapping routes: only a handful of
+        # distinct grid cells, so the weather call must not carry 30 points.
+        points = [{"lat": 32.7 + (i % 3) * 0.01, "lon": -96.8 + (i % 3) * 0.01}
+                  for i in range(30)]
+
+        def fake_get_json(url, provider=None, **kwargs):
+            count = url.split("latitude=")[1].split("&")[0].count("%2C") + 1
+            entry = {"hourly": {"time": ["2026-12-29T14:00"],
+                                "wind_speed_10m": [5.0], "rain": [0.0],
+                                "snowfall": [0.0]}}
+            return [dict(entry) for _ in range(count)]
+
+        with patch("routing.clients._get_json", side_effect=fake_get_json) as get_json:
+            forecasts = clients.fetch_hourly_weather(points)
+        self.assertEqual(len(forecasts), 30)
+        # One chunk, and it carried the deduplicated points, not all 30.
+        self.assertEqual(get_json.call_count, 1)
+        url = get_json.call_args.args[0]
+        self.assertLess(url.split("latitude=")[1].split("&")[0].count("%2C") + 1, 30)
+        # Duplicates share one forecast object (planner caches on identity).
+        self.assertIs(forecasts[0], forecasts[3])
+
+    def test_open_meteo_chunks_run_in_parallel(self):
+        points = [{"lat": 30.0 + i * 0.2, "lon": -95.0} for i in range(120)]
+
+        def fake_get_json(url, provider=None, **kwargs):
+            count = url.split("latitude=")[1].split("&")[0].count("%2C") + 1
+            entry = {"hourly": {"time": [], "wind_speed_10m": [],
+                                "rain": [], "snowfall": []}}
+            return [dict(entry) for _ in range(count)]
+
+        with patch("routing.clients._get_json", side_effect=fake_get_json) as get_json:
+            forecasts = clients.fetch_hourly_weather(points)
+        self.assertEqual(len(forecasts), 120)
+        self.assertEqual(get_json.call_count, 3)  # 50 + 50 + 20
+
+
+class DeadlineTests(SimpleTestCase):
+    def setUp(self):
+        clients._provider_cooldowns.clear()
+
+    def test_expired_deadline_makes_no_request(self):
+        from time import monotonic
+        with patch("routing.clients.urllib.request.urlopen") as urlopen:
+            with self.assertRaises(clients.UpstreamError) as ctx:
+                clients._get_json("https://example.test",
+                                  provider="Routing service (OSRM)",
+                                  deadline=monotonic() - 1)
+        urlopen.assert_not_called()
+        self.assertIn("timed out", str(ctx.exception))
+
+    def test_attempt_timeout_shrinks_to_remaining_budget(self):
+        from time import monotonic
+        with patch("routing.clients.urllib.request.urlopen",
+                   return_value=_FakeResponse({"ok": True})) as urlopen:
+            clients._get_json("https://example.test", deadline=monotonic() + 3)
+        self.assertLessEqual(urlopen.call_args.kwargs["timeout"], 3)
+        self.assertGreater(urlopen.call_args.kwargs["timeout"], 0)
+
+    def test_no_retry_when_budget_cannot_cover_backoff(self):
+        from time import monotonic
+        with patch("routing.clients.urllib.request.urlopen",
+                   side_effect=_http_error(429)) as urlopen, \
+                patch("routing.clients.sleep") as sleep:
+            with self.assertRaises(clients.UpstreamError):
+                clients._get_json("https://example.test",
+                                  deadline=monotonic() + 0.6)
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_variants_skipped_when_deadline_is_nearly_spent(self):
+        from time import monotonic
+        route = {"distance": 1_500_000, "duration": 50_000,
+                 "geometry": {"coordinates": [[-87.6, 41.9], [-96.8, 32.8]]}}
+        with patch("routing.planner.clients.fetch_routes",
+                   return_value=[dict(route), dict(route)]) as fetch:
+            routes = planner._three_routes(
+                {"lat": 41.9, "lon": -87.6}, {"lat": 32.8, "lon": -96.8},
+                deadline=monotonic() + 1)
+        # Two alternatives and no time for detours: answer with what we have
+        # instead of stacking more upstream calls past the deadline.
+        self.assertEqual(len(routes), 2)
+        fetch.assert_called_once()
+
+    def test_variants_fetched_in_parallel_and_deduped(self):
+        main = {"distance": 1_500_000, "duration": 50_000,
+                "geometry": {"coordinates": [[-87.6, 41.9], [-96.8, 32.8]]}}
+        variant = {"distance": 1_600_000, "duration": 54_000,
+                   "geometry": {"coordinates": [[-87.6, 41.9], [-96.8, 32.8]]}}
+        calls = []
+
+        def fake_fetch(origin, destination, via=None, deadline=None):
+            calls.append(via)
+            return [dict(main), dict(main)] if via is None else [dict(variant)]
+
+        with patch("routing.planner.clients.fetch_routes", side_effect=fake_fetch):
+            routes = planner._three_routes({"lat": 41.9, "lon": -87.6},
+                                           {"lat": 32.8, "lon": -96.8})
+        self.assertEqual(len(routes), 3)
+        self.assertTrue(routes[2]["_variant"])
+        # Needed one variant, so two attempts (one spare) were fired.
+        self.assertEqual(len([c for c in calls if c is not None]), 2)
+
+
+class GeometryDownsampleTests(SimpleTestCase):
+    def test_long_geometry_is_thinned_keeping_ends(self):
+        coords = [(30.0 + i * 0.001, -95.0) for i in range(10_000)]
+        thinned = planner._downsample(coords)
+        self.assertEqual(len(thinned), planner.MAX_GEOMETRY_POINTS)
+        self.assertEqual(thinned[0], coords[0])
+        self.assertEqual(thinned[-1], coords[-1])
+
+    def test_short_geometry_unchanged(self):
+        coords = [(30.0, -95.0), (31.0, -95.0)]
+        self.assertEqual(planner._downsample(coords), coords)
+
+
+class JsonErrorTests(SimpleTestCase):
+    def test_unexpected_plan_failure_returns_json_502(self):
+        from django.test import Client
+        with patch("routing.views.plan_trip", side_effect=RuntimeError("boom")):
+            response = Client().post(
+                "/api/plan/",
+                data=json.dumps({"origin": "Chicago, IL",
+                                 "destination": "Dallas, TX",
+                                 "departure": "2026-12-31T14:00:00Z",
+                                 "load_lb": 35_000, "spacing_miles": 10}),
+                content_type="application/json",
+            )
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("error", response.json())
+
+    def test_unexpected_geocode_failure_returns_json_502(self):
+        from django.test import Client
+        with patch("routing.views.clients.geocode", side_effect=RuntimeError("boom")):
+            response = Client().get("/api/geocode/?q=Chicago")
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("error", response.json())

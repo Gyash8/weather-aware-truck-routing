@@ -1,4 +1,5 @@
 import json
+import logging
 
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -8,6 +9,8 @@ from . import clients
 from .planner import plan_trip
 
 ALLOWED_SPACING = {10, 25, 50}
+
+logger = logging.getLogger(__name__)
 
 
 @require_GET
@@ -24,6 +27,12 @@ def geocode(request):
         return JsonResponse(clients.geocode(query))
     except clients.UpstreamError as exc:
         return JsonResponse({"error": str(exc)}, status=502)
+    except Exception:
+        logger.exception("Geocode failed unexpectedly")
+        return JsonResponse(
+            {"error": "Geocoding failed unexpectedly. Please retry in a moment."},
+            status=502,
+        )
 
 
 @csrf_exempt
@@ -59,6 +68,14 @@ def plan(request):
     except clients.UpstreamError as exc:
         return JsonResponse(
             {"error": f"{exc}. Please retry in a moment."},
+            status=502,
+        )
+    except Exception:
+        # Never leak an HTML 500 to the frontend: it can only show a bare
+        # "Failed to fetch" for that. A JSON error at least says to retry.
+        logger.exception("Plan failed unexpectedly")
+        return JsonResponse(
+            {"error": "Planning failed unexpectedly. Please retry in a moment."},
             status=502,
         )
     return JsonResponse(result)

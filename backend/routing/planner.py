@@ -8,11 +8,32 @@ rank the routes.
 Plans are cached for 30 minutes. If every upstream provider is failing
 (e.g. rate-limited) and an earlier plan for the same trip exists, that
 stale plan is served with a warning instead of an error.
+
+A plan runs against an overall deadline (PLAN_DEADLINE_SECONDS). Long
+trips at 10-mile spacing used to stack sequential routing variants, retry
+backoffs and one giant weather request until the web server killed the
+worker mid-request; now variant routes and weather chunks run in parallel,
+weather points are deduplicated onto a grid, and every upstream call
+shrinks to fit the remaining budget. If time runs short, optional variant
+routes are skipped rather than failing the whole plan.
 """
+import bisect
 import copy
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from time import monotonic
+
+# Overall budget for building one plan. Well under the 30s default gunicorn
+# worker timeout, so the API always answers (plan, stale plan, or a JSON
+# error) instead of the connection dying mid-request.
+PLAN_DEADLINE_SECONDS = 25
+# Below this much remaining budget, optional variant routes are skipped.
+VARIANT_MIN_REMAINING_SECONDS = 6
+# Route geometry is downsampled to at most this many points in the response;
+# a long route's full geometry is 10k+ points, which bloats the payload and
+# slows map rendering without looking any different at map zoom levels.
+MAX_GEOMETRY_POINTS = 800
 
 from . import clients
 from .geo import METERS_PER_MILE, sample_checkpoints
@@ -61,27 +82,52 @@ def _offset_waypoint(origin: dict, destination: dict, fraction: float, offset_de
     return {"lat": lat - dlon / length * offset_deg, "lon": lon + dlat / length * offset_deg}
 
 
-def _three_routes(origin: dict, destination: dict) -> list[dict]:
-    routes = clients.fetch_routes(origin, destination)
+def _three_routes(origin: dict, destination: dict,
+                  deadline: float | None = None) -> list[dict]:
+    routes = clients.fetch_routes(origin, destination, deadline=deadline)
+    if len(routes) >= 3:
+        return routes[:3]
     # OSRM sometimes returns only 1-2 alternatives. Top up with detours via
-    # offset waypoints so the driver always compares three options; those
-    # routes are labelled as variants in the response.
-    attempts = [(0.5, 0.35), (0.5, -0.35), (0.35, 0.6), (0.65, -0.6)]
-    seen = {round(r["distance"]) for r in routes}
-    for fraction, offset in attempts:
-        if len(routes) >= 3:
-            break
+    # offset waypoints so the driver compares three options; those routes
+    # are labelled as variants in the response. Variants are optional, so
+    # they are skipped entirely when the deadline is nearly spent, and the
+    # attempts run in parallel (one spare, in case a detour duplicates an
+    # existing route) instead of one slow round trip after another.
+    if deadline is not None and deadline - monotonic() < VARIANT_MIN_REMAINING_SECONDS:
+        return routes
+    needed = 3 - len(routes)
+    attempts = [(0.5, 0.35), (0.5, -0.35), (0.35, 0.6), (0.65, -0.6)][:needed + 1]
+
+    def fetch_variant(attempt):
+        fraction, offset = attempt
         try:
-            variant = clients.fetch_routes(
-                origin, destination, via=_offset_waypoint(origin, destination, fraction, offset)
+            return clients.fetch_routes(
+                origin, destination,
+                via=_offset_waypoint(origin, destination, fraction, offset),
+                deadline=deadline,
             )[0]
         except clients.UpstreamError:
-            continue
-        if round(variant["distance"]) not in seen:
+            return None
+
+    with ThreadPoolExecutor(max_workers=len(attempts)) as pool:
+        variants = list(pool.map(fetch_variant, attempts))
+    seen = {round(r["distance"]) for r in routes}
+    for variant in variants:
+        if len(routes) >= 3:
+            break
+        if variant is not None and round(variant["distance"]) not in seen:
             variant["_variant"] = True
             routes.append(variant)
             seen.add(round(variant["distance"]))
     return routes[:3]
+
+
+def _downsample(coords: list, max_points: int = MAX_GEOMETRY_POINTS) -> list:
+    """Thin a polyline to at most ``max_points`` points, keeping both ends."""
+    if len(coords) <= max_points:
+        return coords
+    step = (len(coords) - 1) / (max_points - 1)
+    return [coords[round(i * step)] for i in range(max_points)]
 
 
 def _weather_at(forecast: dict, moment: datetime) -> tuple[float, float, float]:
@@ -90,9 +136,8 @@ def _weather_at(forecast: dict, moment: datetime) -> tuple[float, float, float]:
     if not times:
         return 0.0, 0.0, 0.0
     target = moment.strftime("%Y-%m-%dT%H:00")
-    try:
-        index = times.index(target)
-    except ValueError:
+    index = bisect.bisect_left(times, target)
+    if index >= len(times) or times[index] != target:
         # Clamp to the available forecast window.
         index = 0 if target < times[0] else len(times) - 1
 
@@ -175,10 +220,24 @@ def plan_trip(origin_query: str, destination_query: str, departure_iso: str,
     return result
 
 
+def _weather_window(departure: datetime) -> tuple[str | None, str | None]:
+    """Start/end dates for the weather request: only the days the plan can
+    touch (departure through the +48h slider), clamped to the forecast
+    horizon. Outside it, (None, None) lets the client use its default and
+    _weather_at clamps to the nearest available hour."""
+    today = datetime.now(timezone.utc).date()
+    start = departure.date() - timedelta(days=1)
+    end = departure.date() + timedelta(days=3)
+    if start > today + timedelta(days=15) or end < today - timedelta(days=5):
+        return None, None
+    return start.isoformat(), min(end, today + timedelta(days=15)).isoformat()
+
+
 def _build_plan(origin_query, destination_query, departure, load_lb, spacing_miles):
-    origin = clients.geocode(origin_query)
-    destination = clients.geocode(destination_query)
-    raw_routes = _three_routes(origin, destination)
+    deadline = monotonic() + PLAN_DEADLINE_SECONDS
+    origin = clients.geocode(origin_query, deadline=deadline)
+    destination = clients.geocode(destination_query, deadline=deadline)
+    raw_routes = _three_routes(origin, destination, deadline=deadline)
 
     # Sample checkpoints for every route first, then fetch all weather in a
     # single batched call instead of one request per checkpoint.
@@ -189,10 +248,16 @@ def _build_plan(origin_query, destination_query, departure, load_lb, spacing_mil
         checkpoints = sample_checkpoints(coords, spacing_miles)
         prepared.append((raw, coords, checkpoints))
         all_points.extend(checkpoints)
-    forecasts = clients.fetch_hourly_weather(all_points)
+    start_date, end_date = _weather_window(departure)
+    forecasts = clients.fetch_hourly_weather(
+        all_points, deadline=deadline, start_date=start_date, end_date=end_date
+    )
 
     routes = []
     cursor = 0
+    # Checkpoints sharing a deduplicated forecast also share their 49-point
+    # hourly risk series; compute it once per forecast, not per checkpoint.
+    hourly_risk_cache: dict[int, list[int]] = {}
     for index, (raw, coords, checkpoints) in enumerate(prepared):
         duration = raw["duration"]
         total_miles = raw["distance"] / METERS_PER_MILE
@@ -206,10 +271,13 @@ def _build_plan(origin_query, destination_query, departure, load_lb, spacing_mil
             wind, rain, snow = _weather_at(forecast, eta)
             risk = classify(wind, rain, snow, load_lb)
             # Hourly risk for the 0-48h heatmap slider, from departure time.
-            hourly_risk = []
-            for hour in range(49):
-                w, r, s = _weather_at(forecast, departure + timedelta(hours=hour))
-                hourly_risk.append(int(classify(w, r, s, load_lb)))
+            hourly_risk = hourly_risk_cache.get(id(forecast))
+            if hourly_risk is None:
+                hourly_risk = []
+                for hour in range(49):
+                    w, r, s = _weather_at(forecast, departure + timedelta(hours=hour))
+                    hourly_risk.append(int(classify(w, r, s, load_lb)))
+                hourly_risk_cache[id(forecast)] = hourly_risk
             enriched.append({
                 **checkpoint,
                 "eta": eta.isoformat(),
@@ -225,7 +293,7 @@ def _build_plan(origin_query, destination_query, departure, load_lb, spacing_mil
             "id": index,
             "name": ROUTE_NAMES[index] if index < len(ROUTE_NAMES) else f"Route {index + 1}",
             "variant": bool(raw.get("_variant")),
-            "geometry": [[lat, lon] for lat, lon in coords],
+            "geometry": [[lat, lon] for lat, lon in _downsample(coords)],
             "checkpoints": enriched,
             "summary": summary,
         })

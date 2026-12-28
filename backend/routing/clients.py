@@ -16,6 +16,12 @@ retried with backoff, honouring Retry-After when present, and a provider
 that just failed is put on a short cooldown so repeat plans go straight to
 the next provider instead of re-hitting a rate limit. Error messages name
 the provider, e.g. "Routing service (OSRM) is rate-limited (HTTP 429)".
+
+Every call accepts a ``deadline`` (a ``time.monotonic()`` timestamp). The
+planner sets one overall budget for a plan, and timeouts, retries and
+fallback attempts all shrink to fit inside it, so a slow provider chain can
+never stack up into a request that outlives the web server's worker timeout
+(which used to surface in the browser as a bare "Failed to fetch").
 """
 import copy
 import json
@@ -29,12 +35,15 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
 
 USER_AGENT = "weather-truck-routing/1.0 (assessment project)"
-TIMEOUT = 20
+# Per-attempt timeout. Deliberately short: a provider that has not answered
+# in 8s is better replaced by the next one in the chain than waited on.
+TIMEOUT = 8
 
-# Retry policy for transient upstream failures.
-MAX_RETRIES = 2                 # so up to 3 attempts in total
-RETRY_BACKOFF_SECONDS = (1, 3)  # wait before retry 1, then retry 2
-MAX_RETRY_AFTER_SECONDS = 5     # cap on a server-provided Retry-After
+# Retry policy for transient upstream failures. One retry is enough when
+# there is a whole fallback chain behind it; more just multiplies latency.
+MAX_RETRIES = 1                 # so up to 2 attempts in total
+RETRY_BACKOFF_SECONDS = (0.5, 1.5)  # wait before retry 1, then retry 2
+MAX_RETRY_AFTER_SECONDS = 2     # cap on a server-provided Retry-After
 
 # After a provider fails, skip it for this long (unless every provider in
 # the chain is cooling down, in which case we try them all anyway).
@@ -93,29 +102,51 @@ def _retry_wait(exc: urllib.error.HTTPError, attempt: int) -> float:
     return RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
 
 
+def _remaining(deadline: float | None) -> float | None:
+    """Seconds left until ``deadline``, or None when there is no deadline."""
+    return None if deadline is None else deadline - monotonic()
+
+
 def _get_json(url: str, provider: str = "Upstream service",
-              data: bytes | None = None, headers: dict | None = None):
+              data: bytes | None = None, headers: dict | None = None,
+              deadline: float | None = None):
     """GET (or POST, when ``data`` is given) JSON, retrying rate limits
     (429), server errors (5xx) and connection failures with backoff. Other
-    HTTP errors fail immediately. Errors name ``provider``."""
+    HTTP errors fail immediately. Errors name ``provider``. When a
+    ``deadline`` is given, the per-attempt timeout and any retry wait are
+    clipped to the time left, and no attempt starts once it has passed."""
     request = urllib.request.Request(
         url, data=data, headers={"User-Agent": USER_AGENT, **(headers or {})}
     )
     last_error: Exception | None = None
     for attempt in range(MAX_RETRIES + 1):
+        remaining = _remaining(deadline)
+        if remaining is not None and remaining <= 0.2:
+            raise UpstreamError(
+                f"{provider} timed out (plan deadline reached)", provider=provider
+            )
+        timeout = TIMEOUT if remaining is None else min(TIMEOUT, remaining)
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             last_error = exc
             if exc.code != 429 and exc.code < 500:
                 break
             if attempt < MAX_RETRIES:
-                sleep(_retry_wait(exc, attempt))
+                wait = _retry_wait(exc, attempt)
+                remaining = _remaining(deadline)
+                if remaining is not None and remaining <= wait + 0.5:
+                    break  # no budget for a retry; let the chain move on
+                sleep(wait)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             last_error = exc
             if attempt < MAX_RETRIES:
-                sleep(RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)])
+                wait = RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
+                remaining = _remaining(deadline)
+                if remaining is not None and remaining <= wait + 0.5:
+                    break
+                sleep(wait)
         except Exception as exc:  # e.g. malformed JSON: retrying will not help
             raise UpstreamError(
                 f"{provider} returned an unreadable response", provider=provider
@@ -155,7 +186,7 @@ _geocode_cache: dict[str, dict] = {}
 _geocode_cache_lock = threading.Lock()
 
 
-def geocode(query: str) -> dict:
+def geocode(query: str, deadline: float | None = None) -> dict:
     """Resolve a place name to {name, lat, lon}.
 
     Preset cities are answered locally; anything else goes to Nominatim
@@ -176,6 +207,7 @@ def geocode(query: str) -> dict:
     results = _get_json(
         f"https://nominatim.openstreetmap.org/search?{params}",
         provider="Geocoding service (Nominatim)",
+        deadline=deadline,
     )
     if not results:
         raise UpstreamError(f"Could not find a place called '{query}'.")
@@ -205,14 +237,16 @@ _OSRM_HOSTS = {
 }
 
 
-def _osrm_routes(provider: str, points: list[dict], alternatives: int) -> list[dict]:
+def _osrm_routes(provider: str, points: list[dict], alternatives: int,
+                 deadline: float | None = None) -> list[dict]:
     coords = ";".join(f"{p['lon']},{p['lat']}" for p in points)
     params = urllib.parse.urlencode({
         "alternatives": alternatives,
         "overview": "full",
         "geometries": "geojson",
     })
-    data = _get_json(f"{_OSRM_HOSTS[provider]}/{coords}?{params}", provider=provider)
+    data = _get_json(f"{_OSRM_HOSTS[provider]}/{coords}?{params}", provider=provider,
+                     deadline=deadline)
     if data.get("code") != "Ok" or not data.get("routes"):
         raise UpstreamError(
             f"{provider} could not find a driving route", provider=provider
@@ -268,7 +302,8 @@ def _valhalla_route(trip: dict) -> dict:
     }
 
 
-def _valhalla_routes(provider: str, points: list[dict], alternatives: int) -> list[dict]:
+def _valhalla_routes(provider: str, points: list[dict], alternatives: int,
+                     deadline: float | None = None) -> list[dict]:
     payload = json.dumps({
         "locations": [{"lat": p["lat"], "lon": p["lon"]} for p in points],
         "costing": "auto",
@@ -280,6 +315,7 @@ def _valhalla_routes(provider: str, points: list[dict], alternatives: int) -> li
         provider=provider,
         data=payload,
         headers={"Content-Type": "application/json"},
+        deadline=deadline,
     )
     trips = [data.get("trip")] + [alt.get("trip") for alt in data.get("alternates", [])]
     routes = [_valhalla_route(trip) for trip in trips if trip]
@@ -291,7 +327,8 @@ def _valhalla_routes(provider: str, points: list[dict], alternatives: int) -> li
     return routes
 
 
-def fetch_routes(origin: dict, destination: dict, via: dict | None = None) -> list[dict]:
+def fetch_routes(origin: dict, destination: dict, via: dict | None = None,
+                 deadline: float | None = None) -> list[dict]:
     """Driving routes, trying each routing provider in turn.
 
     Returns internal-shape route objects (see above); with no ``via`` point
@@ -301,10 +338,14 @@ def fetch_routes(origin: dict, destination: dict, via: dict | None = None) -> li
     alternatives = 3 if via is None else 0
     errors = []
     for provider in _available(ROUTING_PROVIDERS):
+        remaining = _remaining(deadline)
+        if remaining is not None and remaining <= 0.2:
+            errors.append(f"{provider} timed out (plan deadline reached)")
+            break
         try:
             if provider in _OSRM_HOSTS:
-                return _osrm_routes(provider, points, alternatives)
-            return _valhalla_routes(provider, points, alternatives)
+                return _osrm_routes(provider, points, alternatives, deadline=deadline)
+            return _valhalla_routes(provider, points, alternatives, deadline=deadline)
         except UpstreamError as exc:
             errors.append(str(exc))
             _cool_down(provider)
@@ -325,17 +366,54 @@ WEATHER_PROVIDERS = [
 ]
 
 
-def _open_meteo_weather(provider: str, points: list[dict]) -> list[dict]:
-    params = urllib.parse.urlencode({
+# Checkpoints from different routes overlap heavily along a shared corridor,
+# and a 10-mile spacing on a long trip means ~100 checkpoints per route.
+# Forecasts are grid data anyway, so points are deduplicated onto a
+# 0.1-degree cell (~7 miles) before fetching, then mapped back. That cuts a
+# Chicago-Dallas plan from ~270 weather points to roughly half.
+WEATHER_GRID_DEGREES = 1  # round(lat, 1) -> 0.1-degree cells
+# Open-Meteo accepts many coordinates per call, but one giant request for a
+# long trip is slow and all-or-nothing; chunks fetched in parallel are both
+# faster and kinder to per-request limits.
+OPEN_METEO_CHUNK_SIZE = 50
+
+
+def _dedupe_points(points: list[dict]) -> tuple[list[dict], list[int]]:
+    """Unique points on the weather grid, plus an index per input point."""
+    unique: list[dict] = []
+    seen: dict[tuple, int] = {}
+    indexes: list[int] = []
+    for point in points:
+        key = (round(point["lat"], WEATHER_GRID_DEGREES),
+               round(point["lon"], WEATHER_GRID_DEGREES))
+        if key not in seen:
+            seen[key] = len(unique)
+            unique.append({"lat": key[0], "lon": key[1]})
+        indexes.append(seen[key])
+    return unique, indexes
+
+
+def _open_meteo_chunk(provider: str, points: list[dict],
+                      deadline: float | None,
+                      start_date: str | None, end_date: str | None) -> list[dict]:
+    query = {
         "latitude": ",".join(str(round(p["lat"], 4)) for p in points),
         "longitude": ",".join(str(round(p["lon"], 4)) for p in points),
         "hourly": "wind_speed_10m,rain,snowfall",
         "wind_speed_unit": "mph",
         "precipitation_unit": "inch",
         "timezone": "UTC",
-        "forecast_days": 7,
-    })
-    data = _get_json(f"https://api.open-meteo.com/v1/forecast?{params}", provider=provider)
+    }
+    if start_date and end_date:
+        # Only the window the plan can touch (departure, ETAs, +48h slider)
+        # instead of a full week for every point.
+        query["start_date"] = start_date
+        query["end_date"] = end_date
+    else:
+        query["forecast_days"] = 7
+    params = urllib.parse.urlencode(query)
+    data = _get_json(f"https://api.open-meteo.com/v1/forecast?{params}",
+                     provider=provider, deadline=deadline)
     # A single location returns an object, multiple return a list.
     entries = data if isinstance(data, list) else [data]
     forecasts = []
@@ -352,6 +430,23 @@ def _open_meteo_weather(provider: str, points: list[dict]) -> list[dict]:
             f"{provider} returned an unexpected response", provider=provider
         )
     return forecasts
+
+
+def _open_meteo_weather(provider: str, points: list[dict],
+                        deadline: float | None = None,
+                        start_date: str | None = None,
+                        end_date: str | None = None) -> list[dict]:
+    chunks = [points[i:i + OPEN_METEO_CHUNK_SIZE]
+              for i in range(0, len(points), OPEN_METEO_CHUNK_SIZE)]
+    if len(chunks) == 1:
+        return _open_meteo_chunk(provider, chunks[0], deadline, start_date, end_date)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(
+            lambda chunk: _open_meteo_chunk(
+                provider, chunk, deadline, start_date, end_date),
+            chunks,
+        ))
+    return [forecast for chunk in results for forecast in chunk]
 
 
 # MET Norway is one call per point, so nearby checkpoints share a forecast:
@@ -411,7 +506,8 @@ def _met_forecast(data: dict) -> dict:
     return {"times": times, "wind_mph": wind, "rain_in_hr": rain, "snow_in_hr": snow}
 
 
-def _met_point_weather(provider: str, lat: float, lon: float) -> dict:
+def _met_point_weather(provider: str, lat: float, lon: float,
+                       deadline: float | None = None) -> dict:
     key = (round(lat, 1), round(lon, 1))
     with _met_cache_lock:
         cached = _met_cache.get(key)
@@ -421,6 +517,7 @@ def _met_point_weather(provider: str, lat: float, lon: float) -> dict:
     data = _get_json(
         f"https://api.met.no/weatherapi/locationforecast/2.0/compact?{params}",
         provider=provider,
+        deadline=deadline,
     )
     forecast = _met_forecast(data)
     if not forecast["times"]:
@@ -432,12 +529,15 @@ def _met_point_weather(provider: str, lat: float, lon: float) -> dict:
     return forecast
 
 
-def _met_weather(provider: str, points: list[dict]) -> list[dict]:
-    # One call per distinct grid cell, a few at a time.
+def _met_weather(provider: str, points: list[dict],
+                 deadline: float | None = None) -> list[dict]:
+    # One call per distinct grid cell, several at a time. A long trip can
+    # mean ~100 cells, so this needs real parallelism to stay in budget.
     cells = sorted({(round(p["lat"], 1), round(p["lon"], 1)) for p in points})
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         fetched = dict(zip(cells, pool.map(
-            lambda cell: _met_point_weather(provider, cell[0], cell[1]), cells
+            lambda cell: _met_point_weather(provider, cell[0], cell[1], deadline),
+            cells,
         )))
     return [
         copy.deepcopy(fetched[(round(p["lat"], 1), round(p["lon"], 1))])
@@ -445,17 +545,30 @@ def _met_weather(provider: str, points: list[dict]) -> list[dict]:
     ]
 
 
-def fetch_hourly_weather(points: list[dict]) -> list[dict]:
+def fetch_hourly_weather(points: list[dict], deadline: float | None = None,
+                         start_date: str | None = None,
+                         end_date: str | None = None) -> list[dict]:
     """Hourly forecast for many points, trying each weather provider.
 
-    Returns one internal-shape forecast per point (see above).
+    Points are deduplicated onto the weather grid first (see
+    ``_dedupe_points``); the returned list still has one forecast per input
+    point, with duplicates sharing the same forecast object.
     """
+    unique, indexes = _dedupe_points(points)
     errors = []
     for provider in _available(WEATHER_PROVIDERS):
+        remaining = _remaining(deadline)
+        if remaining is not None and remaining <= 0.2:
+            errors.append(f"{provider} timed out (plan deadline reached)")
+            break
         try:
             if provider == WEATHER_PROVIDERS[0]:
-                return _open_meteo_weather(provider, points)
-            return _met_weather(provider, points)
+                fetched = _open_meteo_weather(
+                    provider, unique, deadline=deadline,
+                    start_date=start_date, end_date=end_date)
+            else:
+                fetched = _met_weather(provider, unique, deadline=deadline)
+            return [fetched[index] for index in indexes]
         except UpstreamError as exc:
             errors.append(str(exc))
             _cool_down(provider)

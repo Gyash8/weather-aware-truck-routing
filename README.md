@@ -85,8 +85,9 @@ cd backend
 python manage.py test routing
 ```
 
-31 unit tests cover the risk thresholds, load rules, recommendation ordering,
-checkpoint sampling, unit conversions, provider fallbacks and plan caching.
+43 unit tests cover the risk thresholds, load rules, recommendation ordering,
+checkpoint sampling, unit conversions, provider fallbacks, plan caching,
+weather deduplication, the plan deadline and JSON error responses.
 
 ## API
 
@@ -136,10 +137,20 @@ frontend/
   OSRM-compatible routing.openstreetmap.de, then Valhalla; weather tries
   Open-Meteo, then MET Norway. A provider that just failed is skipped for
   five minutes, and error messages name the provider that failed.
-- **One weather call per plan.** All checkpoints of all three routes are
-  batched into a single Open-Meteo request (it accepts many coordinates),
-  instead of one request per checkpoint. On the MET Norway fallback,
-  nearby checkpoints share a 0.1-degree grid cell and results are cached.
+- **One weather fetch per plan, deduplicated and chunked.** Checkpoints
+  from all three routes are deduplicated onto a 0.1-degree grid (the routes
+  overlap along a shared corridor, and forecasts are grid data anyway),
+  then fetched from Open-Meteo in parallel chunks of 50 points, limited to
+  the days the plan can touch. On the MET Norway fallback, grid cells are
+  fetched in parallel and cached.
+- **A hard plan deadline.** Building a plan has a 25-second budget.
+  Per-attempt upstream timeouts are short (8s, one retry), variant routes
+  and weather chunks run in parallel, and every timeout/backoff shrinks to
+  fit the remaining budget. If time runs short, optional variant routes
+  are skipped instead of failing the plan, and the API always answers with
+  JSON - a plan, a cached plan, or an error - never a dropped connection.
+  Route geometry is also downsampled to 800 points in the response, which
+  keeps long-trip payloads small.
 - **Cached plans, stale on error.** Plans are cached for 30 minutes; if
   every provider is failing and an earlier plan for the same trip exists,
   it is served with a warning instead of an error.
@@ -160,11 +171,16 @@ frontend/
 Frontend: `npm run build` in `frontend/`, deploy `frontend/dist` to Vercel or
 Netlify, and set `VITE_API_BASE` to the backend URL at build time.
 
-Backend: any Python host works (Render, Railway, Fly.io). Start command:
+Backend: any Python host works (Render, Railway, Fly.io). Start command
+(also in `backend/Procfile`):
 
 ```bash
-gunicorn config.wsgi:application --bind 0.0.0.0:$PORT
+gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --timeout 120 --workers 1 --threads 4
 ```
+
+The 120s worker timeout is only a safety net for cold starts and slow
+free-tier hosts; the app itself budgets 25s per plan (see Design notes)
+and does not rely on it.
 
 Set `DJANGO_DEBUG=0`, `DJANGO_SECRET_KEY` to a random value and
 `DJANGO_ALLOWED_HOSTS` to your backend domain.
