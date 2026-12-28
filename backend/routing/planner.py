@@ -4,13 +4,33 @@ Pipeline: geocode -> OSRM routes (3 alternatives) -> sample checkpoints ->
 one batched Open-Meteo call for every checkpoint of every route -> classify
 risk at each checkpoint's ETA -> summarise and rank the routes.
 """
+import copy
+import threading
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 
 from . import clients
 from .geo import METERS_PER_MILE, sample_checkpoints
 from .risk import Risk, classify, recommendation_key
 
 ROUTE_NAMES = ["Route A", "Route B", "Route C"]
+
+# Repeat plans for the same trip are served from memory for a few minutes.
+# That keeps double-clicks and page refreshes from re-hitting the free
+# upstream APIs (which rate-limit by IP) for an identical answer.
+PLAN_CACHE_TTL_SECONDS = 600
+_plan_cache: dict[tuple, tuple[float, dict]] = {}
+_plan_cache_lock = threading.Lock()
+
+
+def _plan_cache_key(origin_query, destination_query, departure, load_lb, spacing_miles):
+    return (
+        origin_query.strip().lower(),
+        destination_query.strip().lower(),
+        departure.strftime("%Y-%m-%dT%H"),  # weather is hourly anyway
+        float(load_lb),
+        float(spacing_miles),
+    )
 
 
 def _parse_departure(value: str) -> datetime:
@@ -102,9 +122,17 @@ def _summarise(checkpoints: list[dict], spacing: float, duration: float, distanc
 
 def plan_trip(origin_query: str, destination_query: str, departure_iso: str,
               load_lb: float, spacing_miles: float) -> dict:
+    departure = _parse_departure(departure_iso)
+    cache_key = _plan_cache_key(
+        origin_query, destination_query, departure, load_lb, spacing_miles
+    )
+    with _plan_cache_lock:
+        cached = _plan_cache.get(cache_key)
+        if cached and monotonic() - cached[0] < PLAN_CACHE_TTL_SECONDS:
+            return copy.deepcopy(cached[1])
+
     origin = clients.geocode(origin_query)
     destination = clients.geocode(destination_query)
-    departure = _parse_departure(departure_iso)
     raw_routes = _three_routes(origin, destination)
 
     # Sample checkpoints for every route first, then fetch all weather in a
@@ -174,7 +202,7 @@ def plan_trip(origin_query: str, destination_query: str, departure_iso: str,
     elif load_lb > 30_000:
         warnings.append("Load above 30,000 lb: 45-54 mph winds become No Travel.")
 
-    return {
+    result = {
         "origin": origin,
         "destination": destination,
         "departure": departure.isoformat(),
@@ -185,3 +213,6 @@ def plan_trip(origin_query: str, destination_query: str, departure_iso: str,
         "recommendation_reason": reason,
         "warnings": warnings,
     }
+    with _plan_cache_lock:
+        _plan_cache[cache_key] = (monotonic(), copy.deepcopy(result))
+    return result
